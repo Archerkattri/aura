@@ -262,16 +262,6 @@ def render_frame_torch(
     right = norm(cross(fwd, up))
     up_actual = cross(right, fwd)
 
-    dirs = []
-    origs = []
-    for y_idx in range(H):
-        dy = (y_idx - cy) / fy
-        for x_idx in range(W):
-            dx = (x_idx - cx) / fx
-            d = [dx * right[i] + dy * up_actual[i] + fwd[i] for i in range(3)]
-            dirs.append(norm(d))
-            origs.append(origin)
-
     total_rays = W * H
     all_colors: list[float] = []
 
@@ -279,10 +269,18 @@ def render_frame_torch(
 
     for start in range(0, total_rays, ray_batch):
         end = min(start + ray_batch, total_rays)
+        # Keep only the current batch of camera rays in host memory.
+        dirs = []
+        for index in range(start, end):
+            y_idx, x_idx = divmod(index, W)
+            dx = (x_idx - cx) / fx
+            dy = (y_idx - cy) / fy
+            d = [dx * right[i] + dy * up_actual[i] + fwd[i] for i in range(3)]
+            dirs.append(norm(d))
         result = torch_render_rays(
             scene,
-            ray_origins=origs[start:end],
-            ray_directions=dirs[start:end],
+            ray_origins=[origin] * len(dirs),
+            ray_directions=dirs,
             device=device,
             scene_tensors=st,
         )
