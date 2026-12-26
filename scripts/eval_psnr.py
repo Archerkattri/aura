@@ -169,6 +169,7 @@ def render_frame_cuda(
     device: str = "cuda",
     scale: float = 1.0,
     max_hits: int = 32,
+    ray_batch: int = 65536,
 ) -> tuple[int, int, list[float]]:
     """Render one frame using the compiled CUDA extension (no BVH, fastest path)."""
     from aura.cuda_renderer import cuda_render_rays
@@ -198,34 +199,38 @@ def render_frame_cuda(
     right = norm(cross(fwd, up))
     up_actual = cross(right, fwd)
 
-    dirs = []
-    origs = []
-    for y_idx in range(H):
-        dy = (y_idx - cy) / fy
-        for x_idx in range(W):
+    if ray_batch <= 0:
+        raise ValueError("ray_batch must be positive")
+    all_colors = []
+    for start in range(0, W * H, ray_batch):
+        count = min(ray_batch, W * H - start)
+        origs_np = np.empty((count, 3), dtype=np.float32)
+        origs_np[:] = origin
+        dirs_np = np.empty_like(origs_np)
+        for offset in range(count):
+            y_idx, x_idx = divmod(start + offset, W)
+            dy = (y_idx - cy) / fy
             dx = (x_idx - cx) / fx
             d = [dx * right[i] + dy * up_actual[i] + fwd[i] for i in range(3)]
-            dirs.append(norm(d))
-            origs.append(origin)
+            dirs_np[offset] = norm(d)
 
-    origs_np = np.array(origs, dtype=np.float32)
-    dirs_np = np.array(dirs, dtype=np.float32)
-    batch = cuda_render_rays(
-        scene, origs_np, dirs_np, device=device, use_bvh=False,
-        max_hits=max_hits, require_cuda=True,
-    )
-    # Honesty guard: never report CPU/torch fallback numbers as "cuda". If the
-    # compiled extension did not actually run on the GPU, fail loudly so the
-    # caller switches to --renderer torch (and gets correctly-labelled numbers)
-    # rather than silently mislabelling fallback results.
-    if getattr(batch, "backend", None) != "cuda" or not getattr(batch, "production_ready", False):
-        raise RuntimeError(
-            "cuda renderer did not run on the GPU "
-            f"(backend={getattr(batch, 'backend', None)!r}, "
-            f"reason={getattr(batch, 'reason', None)!r}); "
-            "re-run with --renderer torch for honest CPU numbers."
+        batch = cuda_render_rays(
+            scene, origs_np, dirs_np, device=device, use_bvh=False,
+            max_hits=max_hits, require_cuda=True,
         )
-    all_colors = [v for rgb in batch.color for v in rgb]
+        # Honesty guard: never report CPU/torch fallback numbers as "cuda". If the
+        # compiled extension did not actually run on the GPU, fail loudly so the
+        # caller switches to --renderer torch (and gets correctly-labelled numbers)
+        # rather than silently mislabelling fallback results.
+        if getattr(batch, "backend", None) != "cuda" or not getattr(batch, "production_ready", False):
+            raise RuntimeError(
+                "cuda renderer did not run on the GPU "
+                f"(backend={getattr(batch, 'backend', None)!r}, "
+                f"reason={getattr(batch, 'reason', None)!r}); "
+                "re-run with --renderer torch for honest CPU numbers."
+            )
+        all_colors.extend(v for rgb in batch.color for v in rgb)
+        del batch
     return W, H, all_colors
 
 
@@ -313,8 +318,8 @@ def main():
     parser.add_argument("--scale", type=float, default=1.0,
                         help="Render at this fraction of full resolution (e.g. 0.25 for 1/4). "
                              "GT is downsampled to match. Avoids OOM on large scenes.")
-    parser.add_argument("--ray-batch", type=int, default=128,
-                        help="Ray batch size passed to the renderer (default 128). "
+    parser.add_argument("--ray-batch", type=int, default=None,
+                        help="Rays per batch (Torch 128, CUDA 65536 by default). "
                              "Increase for faster eval if GPU has headroom.")
     parser.add_argument("--renderer", choices=["torch", "cuda", "gsplat", "prism"], default="torch",
                         help="Renderer backend: 'prism' (AURA's own tiled differentiable "
@@ -324,6 +329,10 @@ def main():
     parser.add_argument("--json-out", type=Path, default=None,
                         help="Optional path for a machine-readable metrics report.")
     args = parser.parse_args()
+    if args.ray_batch is None:
+        args.ray_batch = 65536 if args.renderer == "cuda" else 128
+    elif args.ray_batch <= 0:
+        parser.error("--ray-batch must be positive")
 
     from aura.package import load_package
     # Fast path: a binary carriers.npz sidecar (avoids the slow per-element JSON
@@ -386,7 +395,7 @@ def main():
             )
         elif args.renderer == "cuda":
             render_W, render_H, render_pixels = render_frame_cuda(
-                scene, frame, device=args.device, scale=args.scale, max_hits=32
+                scene, frame, device=args.device, scale=args.scale, max_hits=32, ray_batch=args.ray_batch
             )
         else:
             render_W, render_H, render_pixels = render_frame_torch(
